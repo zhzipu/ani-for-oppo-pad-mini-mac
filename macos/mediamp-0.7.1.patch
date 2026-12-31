@@ -1,0 +1,201 @@
+diff --git a/mediamp-mpv/src/cpp/render_macos.mm b/mediamp-mpv/src/cpp/render_macos.mm
+index 3751dce..123d257 100644
+--- a/mediamp-mpv/src/cpp/render_macos.mm
++++ b/mediamp-mpv/src/cpp/render_macos.mm
+@@ -91,10 +91,10 @@ bool set_readback_surface_config(int width, int height) override {
+ protected:
+     // The render thread keeps the CGL context current for its whole lifetime.
+     bool on_thread_start() override {
+-        CGLSetCurrentContext(cgl_context_);
++        if (cgl_context_) CGLSetCurrentContext(cgl_context_);
+         return true;
+     }
+-    void on_thread_exit() override { CGLSetCurrentContext(nullptr); }
++    void on_thread_exit() override { if (cgl_context_) CGLSetCurrentContext(nullptr); }
+     void after_shutdown() override;
+     // MTLTextures are created on the consumer-provided MTLDevice (0 = system default,
+     // or none when the system has no Metal device).
+@@ -117,6 +117,8 @@ void release_readback_locked() override {
+     bool render_frame_pixels_on_render_thread(int width, int height, std::vector<uint32_t> &pixels) override;
+ 
+ private:
++    bool create_sw(mpv_handle *mpv);
++    bool render_sw(void *base, int width, int height, size_t stride);
+     CGLContextObj cgl_context_ = nullptr;
+     id<MTLDevice> mtl_device_ = nil;  // strong (ARC)
+     // CPU readback: the render thread owns readback_scratch_; readback_latest_ is swapped
+@@ -141,15 +143,15 @@ void release_readback_locked() override {
+     GLint num_pixel_formats = 0;
+     CGLError cgl_err = CGLChoosePixelFormat(attrs, &pixel_format, &num_pixel_formats);
+     if (cgl_err != kCGLNoError || !pixel_format) {
+-        LOG(&owner_, LOG_LEVEL_ERROR, "CGLChoosePixelFormat failed: %d", cgl_err);
+-        return false;
++        LOG(&owner_, LOG_LEVEL_WARN, "CGLChoosePixelFormat failed: %d", cgl_err);
++        return create_sw(mpv);
+     }
+     CGLContextObj context = nullptr;
+     cgl_err = CGLCreateContext(pixel_format, nullptr, &context);
+     CGLDestroyPixelFormat(pixel_format);
+     if (cgl_err != kCGLNoError || !context) {
+-        LOG(&owner_, LOG_LEVEL_ERROR, "CGLCreateContext failed: %d", cgl_err);
+-        return false;
++        LOG(&owner_, LOG_LEVEL_WARN, "CGLCreateContext failed: %d", cgl_err);
++        return create_sw(mpv);
+     }
+     cgl_context_ = context;
+ 
+@@ -172,8 +174,36 @@ void release_readback_locked() override {
+         LOG(&owner_, LOG_LEVEL_ERROR,
+             "mpv_render_context_create failed: %s", mpv_error_string(create_result));
+         render_context_ = nullptr;
++        CGLDestroyContext(cgl_context_);
++        cgl_context_ = nullptr;
++        return create_sw(mpv);
++    }
++    attach_update_callback();
++    return start_render_thread();
++}
++
++// Metal can be available without an accelerated CGL pixel format. Keep the same
++// IOSurface ring and let libmpv write into it without a GL context.
++bool macos_renderer::create_sw(mpv_handle *mpv) {
++    mpv_render_param params[] = {
++        {MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_SW)},
++        {MPV_RENDER_PARAM_INVALID, nullptr},
++    };
++    int result = mpv_render_context_create(&render_context_, mpv, params);
++    if (result < 0) {
++        LOG(&owner_, LOG_LEVEL_ERROR, "mpv SW renderer failed: %s", mpv_error_string(result));
++        render_context_ = nullptr;
+         return false;
+     }
++    char *hwdec = mpv_get_property_string(mpv, "hwdec");
++    if (hwdec && (!std::strcmp(hwdec, "auto") || !std::strcmp(hwdec, "videotoolbox"))) {
++        // Direct VideoToolbox surfaces require GL interop. Copy decoded frames
++        // to CPU memory, leaving explicit software decoding untouched.
++        result = mpv_set_property_string(mpv, "hwdec", "videotoolbox-copy");
++        if (result < 0) LOG(&owner_, LOG_LEVEL_ERROR, "hwdec: %s", mpv_error_string(result));
++    }
++    mpv_free(hwdec);
++    LOG(&owner_, LOG_LEVEL_INFO, "mpv render SW via IOSurface");
+     attach_update_callback();
+     return start_render_thread();
+ }
+@@ -219,31 +249,33 @@ void release_readback_locked() override {
+     }
+ 
+     GLuint texture = 0;
+-    glGenTextures(1, &texture);
+-    glBindTexture(GL_TEXTURE_RECTANGLE, texture);
+-    CGLError cgl_err = CGLTexImageIOSurface2D(
+-        cgl_context_, GL_TEXTURE_RECTANGLE, GL_RGBA, width, height,
+-        GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, surface, 0);
+-    glBindTexture(GL_TEXTURE_RECTANGLE, 0);
+-    if (cgl_err != kCGLNoError) {
+-        LOG(&owner_, LOG_LEVEL_ERROR, "CGLTexImageIOSurface2D failed: %d", cgl_err);
+-        glDeleteTextures(1, &texture);
+-        CFRelease(surface);
+-        return false;
+-    }
+-
+     GLuint fbo = 0;
+-    glGenFramebuffers(1, &fbo);
+-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, texture, 0);
+-    GLenum fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+-    if (fbo_status != GL_FRAMEBUFFER_COMPLETE) {
+-        LOG(&owner_, LOG_LEVEL_ERROR, "IOSurface FBO incomplete: 0x%x", fbo_status);
+-        glDeleteFramebuffers(1, &fbo);
+-        glDeleteTextures(1, &texture);
+-        CFRelease(surface);
+-        return false;
++    if (cgl_context_) {
++        glGenTextures(1, &texture);
++        glBindTexture(GL_TEXTURE_RECTANGLE, texture);
++        CGLError cgl_err = CGLTexImageIOSurface2D(
++            cgl_context_, GL_TEXTURE_RECTANGLE, GL_RGBA, width, height,
++            GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, surface, 0);
++        glBindTexture(GL_TEXTURE_RECTANGLE, 0);
++        if (cgl_err != kCGLNoError) {
++            LOG(&owner_, LOG_LEVEL_ERROR, "CGLTexImageIOSurface2D failed: %d", cgl_err);
++            glDeleteTextures(1, &texture);
++            CFRelease(surface);
++            return false;
++        }
++
++        glGenFramebuffers(1, &fbo);
++        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, texture, 0);
++        GLenum fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        if (fbo_status != GL_FRAMEBUFFER_COMPLETE) {
++            LOG(&owner_, LOG_LEVEL_ERROR, "IOSurface FBO incomplete: 0x%x", fbo_status);
++            glDeleteFramebuffers(1, &fbo);
++            glDeleteTextures(1, &texture);
++            CFRelease(surface);
++            return false;
++        }
+     }
+ 
+     id<MTLTexture> metal_texture = nil;
+@@ -260,8 +292,8 @@ void release_readback_locked() override {
+                                                         plane:0];
+         if (!metal_texture) {
+             LOG(&owner_, LOG_LEVEL_ERROR, "newTextureWithDescriptor:iosurface: failed");
+-            glDeleteFramebuffers(1, &fbo);
+-            glDeleteTextures(1, &texture);
++            if (fbo) glDeleteFramebuffers(1, &fbo);
++            if (texture) glDeleteTextures(1, &texture);
+             CFRelease(surface);
+             return false;
+         }
+@@ -281,8 +313,36 @@ void release_readback_locked() override {
+     if (buffer.io_surface) CFRelease((IOSurfaceRef) buffer.io_surface);
+ }
+ 
++bool macos_renderer::render_sw(void *base, int width, int height, size_t stride) {
++    if (!base) return false;
++    int size[] = {width, height};
++    char format[] = "bgr0";
++    mpv_render_param params[] = {
++        {MPV_RENDER_PARAM_SW_SIZE, size},
++        {MPV_RENDER_PARAM_SW_FORMAT, format},
++        {MPV_RENDER_PARAM_SW_STRIDE, &stride},
++        {MPV_RENDER_PARAM_SW_POINTER, base},
++        {MPV_RENDER_PARAM_INVALID, nullptr},
++    };
++    if (mpv_render_context_render(render_context_, params) < 0) return false;
++    // bgr0 leaves alpha undefined. Skia expects opaque BGRA.
++    for (int y = 0; y < height; ++y) {
++        auto *row = (uint32_t *) ((uint8_t *) base + y * stride);
++        for (int x = 0; x < width; ++x) row[x] |= 0xff000000u;
++    }
++    return true;
++}
++
+ bool macos_renderer::render_into(const macos_buffer &buffer) {
+-    if (!render_context_ || !buffer.fbo) return false;
++    if (!render_context_) return false;
++    if (!cgl_context_) {
++        auto surface = (IOSurfaceRef) buffer.io_surface;
++        if (!surface || IOSurfaceLock(surface, 0, nullptr) != kIOReturnSuccess) return false;
++        bool ok = render_sw(IOSurfaceGetBaseAddress(surface), buffer_width_, buffer_height_,
++                            IOSurfaceGetBytesPerRow(surface));
++        return IOSurfaceUnlock(surface, 0, nullptr) == kIOReturnSuccess && ok;
++    }
++    if (!buffer.fbo) return false;
+ 
+     mpv_opengl_fbo fbo{(int) buffer.fbo, buffer_width_, buffer_height_, 0};
+     // No FLIP_Y: mpv then writes the image top-down in surface memory (row 0 = top),
+@@ -390,6 +450,10 @@ void release_readback_locked() override {
+ // from row 0, so the readback is top-down as is.
+ bool macos_renderer::render_frame_pixels_on_render_thread(int width, int height, std::vector<uint32_t> &pixels) {
+     if (!render_context_) return false;
++    if (!cgl_context_) {
++        pixels.resize((size_t) width * height);
++        return render_sw(pixels.data(), width, height, (size_t) width * 4);
++    }
+     GLuint texture = 0, fbo = 0;
+     glGenTextures(1, &texture);
+     glBindTexture(GL_TEXTURE_2D, texture);

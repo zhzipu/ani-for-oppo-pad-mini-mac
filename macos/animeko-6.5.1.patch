@@ -1,0 +1,120 @@
+diff --git a/app/shared/app-data/src/commonMain/kotlin/data/models/preference/VideoScaffoldConfig.kt b/app/shared/app-data/src/commonMain/kotlin/data/models/preference/VideoScaffoldConfig.kt
+index 2721cce..75a8f14 100644
+--- a/app/shared/app-data/src/commonMain/kotlin/data/models/preference/VideoScaffoldConfig.kt
++++ b/app/shared/app-data/src/commonMain/kotlin/data/models/preference/VideoScaffoldConfig.kt
+@@ -14,6 +14,8 @@ import androidx.compose.runtime.Stable
+ import kotlinx.serialization.Serializable
+ import kotlinx.serialization.Transient
+ import me.him188.ani.utils.platform.annotations.SerializationOnly
++import me.him188.ani.utils.platform.currentPlatform
++import me.him188.ani.utils.platform.isMacOS
+ import kotlin.time.Duration
+ import kotlin.time.Duration.Companion.seconds
+ 
+@@ -72,7 +74,7 @@ enum class BackgroundBehavior {
+  * 对哪些数据源过滤 HLS 插播广告 (`HlsManifestFilter`).
+  *
+  * 过滤要在起播前探测播放列表各段的时间戳, 可能含广告的播放列表因此晚 1-4 秒开播, 最多 8 秒.
+- * 多数数据源没有插播广告, 不值得每次都等, 所以默认只对订阅标记过的数据源过滤.
++ * macOS 默认检查所有在线源，其他平台默认检查订阅标记过的源。
+  *
+  * @see VideoScaffoldConfig.hlsAdFilteringMode
+  */
+@@ -240,11 +242,14 @@ data class VideoScaffoldConfig @SerializationOnly constructor(
+ ) {
+     /**
+      * 实际生效的 [hlsAdFilteringMode]. 用户没有选过时, 在 6.2 关闭了过滤 ([enableHlsAdFiltering]) 的保持关闭,
+-     * 其余使用 [HlsAdFilteringMode.SMART].
++     * macOS 默认使用 [HlsAdFilteringMode.ALL]，其他平台使用 [HlsAdFilteringMode.SMART]。
+      */
+     val effectiveHlsAdFilteringMode: HlsAdFilteringMode
+-        get() = hlsAdFilteringMode
+-            ?: if (enableHlsAdFiltering) HlsAdFilteringMode.SMART else HlsAdFilteringMode.OFF
++        get() = hlsAdFilteringMode ?: when {
++            !enableHlsAdFiltering -> HlsAdFilteringMode.OFF
++            currentPlatform().isMacOS() -> HlsAdFilteringMode.ALL
++            else -> HlsAdFilteringMode.SMART
++        }
+ 
+     /**
+      * 应用新的可调倍速范围，并将依赖该范围的值限制在其中。
+diff --git a/app/shared/app-data/src/commonMain/kotlin/data/network/RecommendationRepository.kt b/app/shared/app-data/src/commonMain/kotlin/data/network/RecommendationRepository.kt
+index b87b0bb..9da4b2d 100644
+--- a/app/shared/app-data/src/commonMain/kotlin/data/network/RecommendationRepository.kt
++++ b/app/shared/app-data/src/commonMain/kotlin/data/network/RecommendationRepository.kt
+@@ -26,8 +26,14 @@ import me.him188.ani.client.models.AniSubjectRecommendation
+ import me.him188.ani.utils.coroutines.IO_
+ import me.him188.ani.utils.ktor.ApiInvoker
+ import me.him188.ani.utils.logging.error
++import me.him188.ani.utils.platform.currentPlatform
++import me.him188.ani.utils.platform.isMacOS
+ import kotlin.coroutines.CoroutineContext
+ 
++/** macOS 推荐位只展示可在应用内打开的番剧。 */
++internal fun AniSubjectRecommendation.isVisibleRecommendation(): Boolean =
++    !currentPlatform().isMacOS() || (uri == null && (subjectId ?: 0L) in 1L..Int.MAX_VALUE.toLong())
++
+ class RecommendationRepository(
+     private val homeApi: ApiInvoker<HomeAniApi>,
+     private val ioDispatcher: CoroutineContext = Dispatchers.IO_
+@@ -69,6 +75,7 @@ class RecommendationRepository(
+     }
+ 
+     private fun AniSubjectRecommendation.toRecommendedSubjectInfo(): RecommendedSubjectInfo? {
++        if (!isVisibleRecommendation()) return null
+         val id = subjectId?.takeIf { it > 0 }?.toInt() ?: return null
+         return RecommendedSubjectInfo(
+             bangumiId = id,
+diff --git a/app/shared/app-data/src/commonMain/kotlin/domain/episode/GetSubjectRecommendationFlowUseCase.kt b/app/shared/app-data/src/commonMain/kotlin/domain/episode/GetSubjectRecommendationFlowUseCase.kt
+index e2ed67c..68692a5 100644
+--- a/app/shared/app-data/src/commonMain/kotlin/domain/episode/GetSubjectRecommendationFlowUseCase.kt
++++ b/app/shared/app-data/src/commonMain/kotlin/domain/episode/GetSubjectRecommendationFlowUseCase.kt
+@@ -10,6 +10,7 @@
+ package me.him188.ani.app.domain.episode
+ 
+ import me.him188.ani.app.data.network.SubjectService
++import me.him188.ani.app.data.network.isVisibleRecommendation
+ import me.him188.ani.app.data.models.subject.preferredDisplayName as subjectPreferredDisplayName
+ import me.him188.ani.app.domain.usecase.UseCase
+ import me.him188.ani.utils.platform.Uuid
+@@ -44,7 +45,8 @@ fun interface GetSubjectRecommendationUseCase : UseCase {
+ 
+ class GetSubjectRecommendationUseCaseImpl(private val service: SubjectService) : GetSubjectRecommendationUseCase {
+     override suspend fun invoke(subjectId: Int): List<SubjectRecommendation> {
+-        return service.getSubjectRecommendations(subjectId, 15).map {
++        return service.getSubjectRecommendations(subjectId, 15).mapNotNull {
++            if (!it.isVisibleRecommendation()) return@mapNotNull null
+             SubjectRecommendation(
+                 subjectId = it.subjectId,
+                 name = it.subjectName,
+diff --git a/app/shared/app-data/src/commonTest/kotlin/data/models/preference/VideoScaffoldConfigTest.kt b/app/shared/app-data/src/commonTest/kotlin/data/models/preference/VideoScaffoldConfigTest.kt
+index 6b5fdf2..4333377 100644
+--- a/app/shared/app-data/src/commonTest/kotlin/data/models/preference/VideoScaffoldConfigTest.kt
++++ b/app/shared/app-data/src/commonTest/kotlin/data/models/preference/VideoScaffoldConfigTest.kt
+@@ -10,6 +10,8 @@
+ package me.him188.ani.app.data.models.preference
+ 
+ import me.him188.ani.app.data.persistent.DataStoreJson
++import me.him188.ani.utils.platform.currentPlatform
++import me.him188.ani.utils.platform.isMacOS
+ import kotlin.test.Test
+ import kotlin.test.assertEquals
+ import kotlin.test.assertFailsWith
+@@ -52,10 +54,15 @@ class VideoScaffoldConfigTest {
+     }
+ 
+     @Test
+-    fun `HLS ad filtering defaults to smart`() {
++    fun `HLS ad filtering uses platform default`() {
+         val config = DataStoreJson.decodeFromString(VideoScaffoldConfig.serializer(), "{}")
+ 
+-        assertEquals(HlsAdFilteringMode.SMART, config.effectiveHlsAdFilteringMode)
++        val expected = if (currentPlatform().isMacOS()) HlsAdFilteringMode.ALL else HlsAdFilteringMode.SMART
++        assertEquals(expected, config.effectiveHlsAdFilteringMode)
++        assertEquals(
++            HlsAdFilteringMode.SMART,
++            config.copy(hlsAdFilteringMode = HlsAdFilteringMode.SMART).effectiveHlsAdFilteringMode,
++        )
+     }
+ 
+     @Test

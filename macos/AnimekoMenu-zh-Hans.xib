@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.Cocoa.XIB" version="3.0" toolsVersion="14490.70" targetRuntime="MacOSX.Cocoa" useAutolayout="YES">
+    <dependencies>
+        <deployment identifier="macosx"/>
+        <plugIn identifier="com.apple.InterfaceBuilder.CocoaPlugin" version="14490.70"/>
+    </dependencies>
+    <objects>
+        <customObject id="-2" userLabel="File's Owner" customClass="NSApplication"/>
+        <customObject id="-1" userLabel="First Responder" customClass="FirstResponder"/>
+        <customObject id="-3" userLabel="Application" customClass="NSObject"/>
+        <menu title="主菜单" systemMenu="main" id="mainMenu">
+            <items>
+                <menuItem title="Animeko" id="app">
+                    <modifierMask key="keyEquivalentModifierMask"/>
+                    <menu key="submenu" title="Animeko" systemMenu="apple" id="appMenu">
+                        <items>
+                            <menuItem title="关于 Animeko" id="about">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="orderFrontStandardAboutPanel:" target="-1" id="showAbout"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem isSeparatorItem="YES" id="afterAbout"/>
+                            <menuItem title="服务" id="services">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <menu key="submenu" title="服务" systemMenu="services" id="servicesMenu"/>
+                            </menuItem>
+                            <menuItem isSeparatorItem="YES" id="afterServices"/>
+                            <menuItem title="隐藏 Animeko" keyEquivalent="h" id="hide">
+                                <connections>
+                                    <action selector="hide:" target="-1" id="hideApp"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="隐藏其他" keyEquivalent="h" id="hideOthers">
+                                <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
+                                <connections>
+                                    <action selector="hideOtherApplications:" target="-1" id="hideOtherApps"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="全部显示" id="showAll">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="unhideAllApplications:" target="-1" id="showAllApps"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem isSeparatorItem="YES" id="beforeQuit"/>
+                            <menuItem title="退出 Animeko" keyEquivalent="q" id="quit">
+                                <connections>
+                                    <action selector="terminate:" target="-1" id="quitApp"/>
+                                </connections>
+                            </menuItem>
+                        </items>
+                    </menu>
+                </menuItem>
+            </items>
+        </menu>
+    </objects>
+</document>
